@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>DTDC Label Generator</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 20px; background: #f7f9fc; }
+    h1 { text-align: center; }
+    .container { max-width: 900px; margin: auto; background: #fff; padding: 20px; border-radius: 10px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
+    label { display: block; margin-top: 10px; font-weight: bold; }
+    input, select, textarea, button { width: 100%; padding: 8px; margin-top: 5px; border-radius: 6px; border: 1px solid #ccc; }
+    textarea { height: 120px; }
+    button { background: #007bff; color: #fff; font-size: 16px; border: none; cursor: pointer; margin-top: 10px; }
+    button:hover { background: #0056b3; }
+    .row { display: flex; gap: 20px; }
+    .col { flex: 1; }
+    .log { background: #111; color: #0f0; padding: 10px; font-family: monospace; height: 200px; overflow: auto; margin-top: 20px; border-radius: 6px; }
+    .small { font-weight: normal; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>DTDC Label Generator</h1>
+
+    <div class="row">
+      <div class="col">
+        <label>Access Token</label>
+        <input type="text" id="accessToken" placeholder="Enter Access Token">
+      </div>
+      <div class="col">
+        <label>User ID</label>
+        <input type="text" id="userId" placeholder="Enter User ID">
+      </div>
+      <div class="col">
+        <label>Client ID</label>
+        <input type="text" id="clientId" placeholder="Enter Client ID">
+      </div>
+    </div>
+
+    <label>Label Type</label>
+    <select id="labelType">
+      <option value="routing">4x4 Routing Label</option>
+      <option value="shipping">4x6 Shipping Label</option>
+    </select>
+
+    <label>Concurrency</label>
+    <select id="concurrency">
+      <option value="25">25</option>
+      <option value="50">50</option>
+      <option value="100">100</option>
+    </select>
+
+    <label>Upload Excel (first column = Reference Numbers)</label>
+    <input type="file" id="fileInput" accept=".xlsx,.xls">
+
+    <label>Or Enter Reference Numbers (one per line)</label>
+    <textarea id="manualRefs"></textarea>
+
+    <label class="small"><input type="checkbox" id="mergeOutput"> Merge all PDFs into one</label>
+    <label class="small"><input type="checkbox" id="zipAll"> Zip all PDFs</label>
+
+    <button id="startBtn">Generate Labels</button>
+    <button id="downloadFailedBtn" disabled>Download Failed References</button>
+
+    <div class="log" id="log"></div>
+  </div>
+
+<script>
+const $ = id => document.getElementById(id);
+function log(msg){ const l=$('log'); l.textContent += msg+"\n"; l.scrollTop=l.scrollHeight; }
+
+let failedRefs = [];
+
+// Parse Excel file
+$('fileInput').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (evt) => {
+    const data = new Uint8Array(evt.target.result);
+    const workbook = XLSX.read(data, { type: 'array' });
+    const sheetName = workbook.SheetNames[0];
+    const sheet = workbook.Sheets[sheetName];
+    const rows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
+    const refs = rows.flat().filter(x => !!x && typeof x === 'string');
+    $('manualRefs').value = refs.join('\n');
+    log(`Parsed ${refs.length} reference numbers from Excel`);
+  };
+  reader.readAsArrayBuffer(file);
+});
+
+async function fetchLabel(ref, token, uid, cid, type){
+  const headers={
+    'accept':'application/json, text/plain, */*',
+    'content-type':'application/json',
+    'access-token':token,
+    'user-id':uid,
+    'organisation-id':'1'
+  };
+  let url, body;
+  if(type==='routing'){
+    url='https://obbv2prod.dtdc.in/print/coordinator/getRoutinglabelStream';
+    body=JSON.stringify({referenceNumberClientIdMapping:[{referenceNumber:ref,clientId:cid}],isSmall:false});
+  } else {
+    url='https://obbv2prod.dtdc.in/print/coordinator/getShippingLabel4x6';
+    body=JSON.stringify({referenceNumberClientIdMapping:[{referenceNumber:ref,clientId:cid}],isSmall:false});
+  }
+  try{
+    const res=await fetch(url,{method:'POST',headers,body});
+    if(!res.ok) throw new Error(res.status);
+    const blob=await res.blob();
+    return { filename: ref+'.pdf', blob, type:'pdf' };
+  }catch(err){
+    log(`Error ${ref}: ${err}`);
+    failedRefs.push(ref);
+    return null;
+  }
+}
+
+async function run(){
+  failedRefs = [];
+  $('downloadFailedBtn').disabled = true;
+
+  const refs=$('manualRefs').value.split(/\n|,/).map(x=>x.trim()).filter(Boolean);
+  if(!refs.length) return alert('No references');
+  const token=$('accessToken').value.trim();
+  const uid=$('userId').value.trim();
+  const cid=$('clientId').value.trim();
+  const type=$('labelType').value;
+  const conc=parseInt($('concurrency').value);
+  const merge=$('mergeOutput').checked;
+  const zipAll=$('zipAll').checked;
+
+  log(`Starting ${refs.length} requests with concurrency ${conc}`);
+
+  const results=[];
+  let i=0;
+  async function worker(){
+    while(i<refs.length){
+      const ref=refs[i++];
+      const r=await fetchLabel(ref,token,uid,cid,type);
+      if(r) results.push(r);
+      log(`Done ${ref}`);
+    }
+  }
+  const workers=Array.from({length:conc},worker);
+  await Promise.all(workers);
+
+  const pdfs=results.filter(Boolean).filter(x=>x.type==='pdf');
+
+  if(merge && pdfs.length>0){
+    const { PDFDocument } = PDFLib;
+    const merged=await PDFDocument.create();
+    for(const p of pdfs){
+      const bytes=await p.blob.arrayBuffer();
+      const pdf=await PDFDocument.load(bytes);
+      const pages=await merged.copyPages(pdf,pdf.getPageIndices());
+      pages.forEach(pg=>merged.addPage(pg));
+    }
+    const mergedBytes=await merged.save();
+    saveAs(new Blob([mergedBytes],{type:'application/pdf'}),'Merged_Labels.pdf');
+    log('Downloaded merged PDF');
+  } else if(zipAll && pdfs.length>0){
+    const zip=new JSZip();
+    for(const p of pdfs) zip.file(p.filename,p.blob);
+    const z=await zip.generateAsync({type:'blob'});
+    saveAs(z,'Labels_Bundle.zip');
+    log('Downloaded zip');
+  } else {
+    for(const p of pdfs) saveAs(p.blob,p.filename);
+  }
+
+  if(failedRefs.length > 0){
+    $('downloadFailedBtn').disabled = false;
+    log(`Total Failed: ${failedRefs.length}`);
+  }
+}
+
+$('startBtn').addEventListener('click',run);
+
+$('downloadFailedBtn').addEventListener('click', () => {
+  if(failedRefs.length === 0) return;
+  const blob = new Blob([failedRefs.join('\n')], { type: 'text/plain' });
+  saveAs(blob, 'Failed_References.txt');
+});
+</script>
+</body>
+</html>
